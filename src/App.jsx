@@ -1,22 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import * as Diplomat from "@americana/diplomat";
+import React, { useEffect, useMemo, useState, useRef } from "react";
 import * as exifr from "exifr";
-import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from "react-leaflet";
-import L from "leaflet";
+import * as maplibregl from "maplibre-gl";
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+import "maplibre-gl/dist/maplibre-gl.css";
 import {
   MapPin, Camera, Plus, Search, Heart, Trash2, Edit3, X,
   Globe, Calendar, Image as ImageIcon, Compass, Menu, Images
 } from "lucide-react";
-import "leaflet/dist/leaflet.css";
 import "./App.css";
-
-// Fix Leaflet marker images when bundled by Vite.
-delete L.Icon.Default.prototype._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon-2x.png",
-  iconUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon.png",
-  shadowUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png",
-});
-
+maplibregl.setWorkerUrl(workerUrl);
 const sampleMemories = [
   { id: 1, title: "A Beautiful Evening", location: "Marina Beach, Chennai", date: "2026-01-15", category: "Travel", image: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=900", description: "A peaceful evening beside the beautiful ocean.", lat: 13.0499, lng: 80.2824, favorite: true },
   { id: 2, title: "Mountain Adventures", location: "Ooty, Tamil Nadu", date: "2026-02-10", category: "Adventure", image: "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b?w=900", description: "Exploring the mountains and enjoying nature.", lat: 11.4102, lng: 76.695, favorite: false },
@@ -29,67 +22,151 @@ const emptyForm = { title: "", location: "", date: "", category: "Travel", descr
 
 async function searchPlaces(query) {
   if (!query.trim()) return [];
-  const response = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=6&q=${encodeURIComponent(query)}`);
-  if (!response.ok) throw new Error("Location search is temporarily unavailable.");
+
+  const response = await fetch(
+    `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=6&accept-language=en&q=${encodeURIComponent(query)}`
+  );
+
+  if (!response.ok) {
+    throw new Error("Location search is temporarily unavailable.");
+  }
+
   return response.json();
 }
 
 async function reversePlace(lat, lng) {
-  const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}`);
-  if (!response.ok) throw new Error("Could not identify this location.");
+  const response = await fetch(
+    `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&accept-language=en`
+  );
+
+  if (!response.ok) {
+    throw new Error("Could not identify this location.");
+  }
+
   const data = await response.json();
+
   return data.display_name || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 }
+function MemoryMap({ position, locationGroups, onChoose, onSelectGroup }) {
+  const mapContainer = useRef(null);
+  const mapRef = useRef(null);
+  const markersRef = useRef([]);
 
-function MapMover({ position }) {
-  const map = useMap();
-
+  // Create the map
   useEffect(() => {
-    map.whenReady(() => {
-      map.invalidateSize();
+    if (!mapContainer.current || mapRef.current) return;
+
+    const map = new maplibregl.Map({
+      container: mapContainer.current,
+      style: "https://tiles.openfreemap.org/styles/liberty",
+      center: [78.9629, 20.5937],
+      zoom: 5,
     });
 
-    const container = map.getContainer();
-    const observer = new ResizeObserver(() => {
-      map.invalidateSize();
-    });
-    observer.observe(container);
+    mapRef.current = map;
 
-    const timer = setTimeout(() => map.invalidateSize(), 250);
+    map.addControl(new maplibregl.NavigationControl(), "top-right");
 
-    return () => {
-      observer.disconnect();
-      clearTimeout(timer);
-    };
-  }, [map]);
-
-  useEffect(() => {
-    if (position) {
-      map.flyTo([position.lat, position.lng], 13, {
-        duration: 0.8,
+    map.once("styledata", () => {
+      Diplomat.localizeStyle(map, ["en"], {
+        glossLocalNames: true,
       });
-    }
-  }, [map, position]);
+    });
 
-  return null;
-}
+    map.on("click", async (event) => {
+      const lat = event.lngLat.lat;
+      const lng = event.lngLat.lng;
 
-function MapClickHandler({ onChoose }) {
-  useMapEvents({
-    click: async (event) => {
-      const { lat, lng } = event.latlng;
-      onChoose({ lat, lng, label: "Finding place name..." });
+      onChoose({
+        lat,
+        lng,
+        label: "Finding place name...",
+      });
+
       try {
         const label = await reversePlace(lat, lng);
         onChoose({ lat, lng, label });
       } catch {
-        onChoose({ lat, lng, label: `${lat.toFixed(5)}, ${lng.toFixed(5)}` });
+        onChoose({
+          lat,
+          lng,
+          label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+        });
       }
-    },
-  });
-  return null;
-}
+    });
 
+    const observer = new ResizeObserver(() => {
+      map.resize();
+    });
+
+    observer.observe(mapContainer.current);
+
+    return () => {
+      observer.disconnect();
+      markersRef.current.forEach((marker) => marker.remove());
+      markersRef.current = [];
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Move the map when a new location is selected
+  useEffect(() => {
+    const map = mapRef.current;
+
+    if (map && position) {
+      map.flyTo({
+        center: [position.lng, position.lat],
+        zoom: 13,
+        duration: 800,
+      });
+    }
+  }, [position]);
+
+  // Display saved memory markers
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    markersRef.current.forEach((marker) => marker.remove());
+    markersRef.current = [];
+
+    locationGroups.forEach((group) => {
+      const markerElement = document.createElement("div");
+      markerElement.className = "memoramap-marker";
+      markerElement.innerHTML = "📍";
+
+      const popupContent = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = group.name;
+
+      const count = document.createElement("p");
+      count.textContent = `${group.memories.length} photo(s)`;
+
+      const button = document.createElement("button");
+      button.className = "popup-button";
+      button.textContent = "Open photo gallery";
+      button.addEventListener("click", () => onSelectGroup(group));
+
+      popupContent.append(title, count, button);
+
+      const marker = new maplibregl.Marker({
+        element: markerElement,
+      })
+        .setLngLat([group.lng, group.lat])
+        .setPopup(new maplibregl.Popup().setDOMContent(popupContent))
+        .addTo(map);
+
+      markerElement.addEventListener("click", () => {
+        onSelectGroup(group);
+      });
+
+      markersRef.current.push(marker);
+    });
+  }, [locationGroups, onSelectGroup]);
+
+  return <div ref={mapContainer} className="maplibre-map" />;
+}
 function App() {
   const [memories, setMemories] = useState(() => {
     try {
@@ -361,18 +438,20 @@ function App() {
         </div>
 
         <div className="map-container">
-          <MapContainer center={[20.5937, 78.9629]} zoom={5} scrollWheelZoom className="leaflet-map">
-            <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-            <MapMover position={mapPosition} />
-            <MapClickHandler onChoose={handleMapChoose} />
-            {locationGroups.map((group) => (
-              <Marker key={group.key} position={[group.lat, group.lng]} eventHandlers={{ click: () => selectGroup(group) }}>
-                <Popup><strong>{group.name}</strong><br />{group.memories.length} photo(s)<br /><button className="popup-button" onClick={() => selectGroup(group)}>Open photo gallery</button></Popup>
-              </Marker>
-            ))}
-          </MapContainer>
-          <div className="map-label"><span className="live-dot" /> OPENSTREETMAP</div>
-          <div className="map-count"><MapPin size={16} /> {locationGroups.length} Saved Locations</div>
+          <MemoryMap
+            position={mapPosition}
+            locationGroups={locationGroups}
+            onChoose={handleMapChoose}
+            onSelectGroup={selectGroup}
+          />
+
+          <div className="map-label">
+            <span className="live-dot" /> OPENFREEMAP
+          </div>
+
+          <div className="map-count">
+            <MapPin size={16} /> {locationGroups.length} Saved Locations
+          </div>
         </div>
         <p className="map-help">Tip: click anywhere on the map to choose a location and add photos there.</p>
 
@@ -388,16 +467,38 @@ function App() {
             <div className="location-photo-grid">
               {selectedLocation.memories.map((memory) => (
                 <article className="location-photo-card" key={memory.id}>
-                  <img src={memory.image} alt={memory.title || memory.location} onClick={() => setDetailMemory(memory)} />
-                  <div><strong>{memory.title || "Untitled memory"}</strong><span>{memory.date || "Date not set"}</span>
+                  <img
+                    src={memory.image}
+                    alt={memory.title || memory.location}
+                    onClick={() => setDetailMemory(memory)}
+                  />
+
+                  <div>
+                    <strong>{memory.title || "Untitled memory"}</strong>
+                    <span>{memory.date || "Date not set"}</span>
+
                     <div className="location-photo-actions">
                       <button onClick={() => setDetailMemory(memory)}>View</button>
-                      <button onClick={() => openEditModal(memory)} aria-label="Edit photo"><Edit3 size={15} /></button>
-                      <button onClick={() => deleteMemory(memory.id)} aria-label="Delete photo"><Trash2 size={15} /></button>
+                      <button onClick={() => openEditModal(memory)} aria-label="Edit photo">
+                        <Edit3 size={15} />
+                      </button>
+                      <button onClick={() => deleteMemory(memory.id)} aria-label="Delete photo">
+                        <Trash2 size={15} />
+                      </button>
                     </div>
                   </div>
                 </article>
               ))}
+
+              {/* Add new photo card at the end */}
+              <button
+                className="add-memory-card"
+                onClick={() => openAddModal(selectedLocation)}
+              >
+                <Plus size={32} />
+                <strong>Add Memory / Photo</strong>
+                <span>Save another memory at this location</span>
+              </button>
             </div>
           </div>
         )}
